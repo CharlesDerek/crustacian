@@ -104,7 +104,7 @@ pub struct ImportStats {
 pub fn import_legacy(data_dir: &Path, dry_run: bool) -> io::Result<ImportStats> {
     let source = data_dir.join("telemetry.ndjson");
     let file = File::open(&source)?;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::HashMap::new();
     let mut parsed = Vec::new();
     let mut stats = ImportStats::default();
     for line in BufReader::new(file).lines() {
@@ -132,12 +132,23 @@ pub fn import_legacy(data_dir: &Path, dry_run: bool) -> io::Result<ImportStats> 
             stats.malformed += 1;
             continue;
         }
-        if !seen.insert((endpoint.to_owned(), id.to_owned())) {
+        // Normalize JSON formatting so whitespace and object key ordering do not
+        // turn a harmless replay into a collision.
+        let body = serde_json::to_string(&value)?;
+        let key = (endpoint.to_owned(), id.to_owned());
+        if let Some(previous) = seen.get(&key) {
+            if previous != &body {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "legacy event ID reused with different body; no events imported",
+                ));
+            }
             stats.duplicates += 1;
             continue;
         }
+        seen.insert(key, body.clone());
         stats.valid += 1;
-        parsed.push((endpoint.to_owned(), id.to_owned(), line, schema.to_owned()));
+        parsed.push((endpoint.to_owned(), id.to_owned(), body, schema.to_owned()));
     }
     if dry_run || stats.malformed > 0 {
         return Ok(stats);
@@ -152,7 +163,30 @@ pub fn import_legacy(data_dir: &Path, dry_run: bool) -> io::Result<ImportStats> 
         .map_err(io_error)?
         .as_millis() as i64;
     for (endpoint, id, body, schema) in parsed {
-        stats.imported += tx.execute("INSERT OR IGNORE INTO events(endpoint_id,event_id,body,schema_version,accepted_ms) VALUES (?1,?2,?3,?4,?5)", params![endpoint,id,body,schema,accepted_ms]).map_err(io_error)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT body FROM events WHERE endpoint_id=?1 AND event_id=?2",
+                params![endpoint, id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(io_error)?;
+        match existing {
+            Some(previous) => {
+                // Older imports stored the original line, including formatting.
+                let previous: Value = serde_json::from_str(&previous)?;
+                if serde_json::to_string(&previous)? != body {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "legacy event conflicts with stored event; import rolled back",
+                    ));
+                }
+                stats.duplicates += 1;
+            }
+            None => {
+                stats.imported += tx.execute("INSERT INTO events(endpoint_id,event_id,body,schema_version,accepted_ms) VALUES (?1,?2,?3,?4,?5)", params![endpoint,id,body,schema,accepted_ms]).map_err(io_error)?;
+            }
+        }
     }
     tx.commit().map_err(io_error)?;
     Ok(stats)
@@ -236,5 +270,67 @@ mod tests {
         assert_eq!(stats.imported, 1);
         assert_eq!(event_count(dir.path()).unwrap(), 1);
         assert!(source.exists());
+    }
+    #[test]
+    fn importer_rejects_conflicting_source_even_in_dry_run() {
+        for dry_run in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("telemetry.ndjson");
+            let contents = "{\"endpoint_id\":\"e\",\"event_id\":\"1\",\"result\":\"clean\"}\n{\"endpoint_id\":\"e\",\"event_id\":\"1\",\"result\":\"infected\"}\n";
+            std::fs::write(&source, contents).unwrap();
+            let error = import_legacy(dir.path(), dry_run).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert!(!dir.path().join("telemetry.sqlite3").exists());
+            assert_eq!(std::fs::read_to_string(source).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn importer_rolls_back_whole_batch_on_stored_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("telemetry.ndjson");
+        std::fs::write(
+            &source,
+            "{\"endpoint_id\":\"e\",\"event_id\":\"existing\",\"result\":\"clean\"}\n",
+        )
+        .unwrap();
+        assert_eq!(import_legacy(dir.path(), false).unwrap().imported, 1);
+        // A new row is inserted before the conflicting row is encountered.
+        std::fs::write(&source, "{\"endpoint_id\":\"e\",\"event_id\":\"new\"}\n{\"endpoint_id\":\"e\",\"event_id\":\"existing\",\"result\":\"infected\"}\n").unwrap();
+        let error = import_legacy(dir.path(), false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(event_count(dir.path()).unwrap(), 1);
+        let conn = open(dir.path(), false).unwrap();
+        let body: String = conn
+            .query_row(
+                "SELECT body FROM events WHERE event_id='existing'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["result"],
+            "clean"
+        );
+    }
+
+    #[test]
+    fn importer_accepts_formatting_only_replays_and_endpoint_scoped_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("telemetry.ndjson");
+        std::fs::write(&source, "{\"endpoint_id\":\"a\",\"event_id\":\"1\"}\n{ \"event_id\": \"1\", \"endpoint_id\": \"a\" }\n{\"endpoint_id\":\"b\",\"event_id\":\"1\"}\n").unwrap();
+        let stats = import_legacy(dir.path(), false).unwrap();
+        assert_eq!((stats.valid, stats.duplicates, stats.imported), (2, 1, 2));
+        // Simulate a database created by the older verbatim-line importer.
+        let conn = open(dir.path(), false).unwrap();
+        conn.execute(
+            "UPDATE events SET body=?1 WHERE endpoint_id='a'",
+            ["{ \"event_id\": \"1\", \"endpoint_id\": \"a\" }"],
+        )
+        .unwrap();
+        drop(conn);
+        let stats = import_legacy(dir.path(), false).unwrap();
+        assert_eq!((stats.duplicates, stats.imported), (3, 0));
+        assert_eq!(event_count(dir.path()).unwrap(), 2);
     }
 }

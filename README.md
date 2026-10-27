@@ -152,7 +152,12 @@ reuse of an endpoint/event ID with a different body is rejected. The indexed
 primary key keeps deduplication independent of history scans.
 If `telemetry.ndjson` exists and no database has been created, ingest refuses
 new writes until the legacy file is imported. The importer leaves that file in
-place and refuses to commit if it finds malformed lines:
+place and refuses to commit if it finds malformed lines or conflicting bodies
+for the same endpoint/event ID. Conflicts with stored evidence roll back the
+whole import, including rows encountered before the conflict. JSON whitespace
+and object key order are ignored when identifying identical legacy replays.
+Dry-run validates the source file without opening the database; conflicts with
+existing stored evidence are checked during the transactional import:
 
 ```bash
 crustacian-ingest --import-legacy target/crustacian-ingest --dry-run
