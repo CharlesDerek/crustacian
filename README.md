@@ -337,3 +337,18 @@ If Crustacian helps you secure your systems, please consider:
 * Starring the repository
 * Opening issues or feature requests
 * Contributing improvements
+
+### Safe telemetry recovery replay
+
+```bash
+cargo run --locked --example telemetry_replay > telemetry-replay.json
+cargo test --locked --all-targets
+```
+
+The example exports deterministic synthetic JSON using the real durable spool,
+HTTP sender, batch validator, and SQLite store. A constrained loopback receiver
+injects backpressure and an incomplete acknowledgement after committing; the
+sender retains the event until a subsequent replay is acknowledged. Assertions
+verify a single stored row and successful spool compaction. It uses temporary
+storage, executes no scanner or response action, and exercises neither TLS,
+authentication, an investigation UI, nor an Athernex adapter.
