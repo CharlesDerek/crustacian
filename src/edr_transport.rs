@@ -153,6 +153,7 @@ pub struct RetrySchedule {
 struct HttpTarget {
     scheme: String,
     host: String,
+    authority: String,
     port: u16,
     path: String,
     url: String,
@@ -782,7 +783,7 @@ fn post_json(
         stream,
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
         target.path,
-        target.host,
+        target.authority,
         auth_header,
         body.len()
     )?;
@@ -1013,6 +1014,7 @@ fn parse_http_url(url: &str) -> io::Result<HttpTarget> {
     Ok(HttpTarget {
         scheme,
         host,
+        authority: host_port,
         port,
         path,
         url: normalized_url,
@@ -1048,12 +1050,12 @@ fn parse_http_response(response: &[u8]) -> io::Result<(u16, Vec<u8>)> {
         return Err(invalid());
     }
     let mut lines = headers.split("\r\n");
-    let status = lines
-        .next()
-        .ok_or_else(invalid)?
-        .split(' ')
-        .collect::<Vec<_>>();
-    if status.len() < 2
+    let status_line = lines.next().ok_or_else(invalid)?;
+    if status_line.bytes().any(|b| b.is_ascii_control()) {
+        return Err(invalid());
+    }
+    let status = status_line.splitn(3, ' ').collect::<Vec<_>>();
+    if status.len() != 3
         || !matches!(status[0], "HTTP/1.0" | "HTTP/1.1")
         || status[1].len() != 3
         || !status[1].bytes().all(|b| b.is_ascii_digit())
@@ -1124,6 +1126,8 @@ mod tests {
             "HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
             "HTTP/1.1 202 Accepted\r\n\r\n{}",
             "NOTHTTP 202 Accepted\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 202 Accepted\nInjected: yes\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 202\r\nContent-Length: 2\r\n\r\n{}",
         ] {
             assert!(
                 parse_http_response(response.as_bytes()).is_err(),
@@ -1136,8 +1140,30 @@ mod tests {
     fn ipv6_loopback_url_is_normalized_once() {
         let target = parse_http_url("http://[::1]:8080/v1/ingest").unwrap();
         assert_eq!(target.host, "::1");
+        assert_eq!(target.authority, "[::1]:8080");
         assert_eq!(target.url, "http://[::1]:8080/v1/ingest");
         assert!(parse_http_url("http://[2001:db8::1]/v1/ingest").is_err());
+    }
+
+    #[test]
+    fn loopback_request_preserves_nondefault_port_in_host_header() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            stream.read_to_string(&mut request).unwrap();
+            assert!(request.contains(&format!("\r\nHost: {address}\r\n")));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+        });
+        let target = parse_http_url(&format!("http://{address}/v1/ingest")).unwrap();
+        assert_eq!(
+            post_json(&target, None, b"{}").unwrap(),
+            (200, b"{}".to_vec())
+        );
+        server.join().unwrap();
     }
 
     #[test]
@@ -1148,39 +1174,46 @@ mod tests {
     }
 
     #[test]
-    fn truncated_acknowledgement_retains_durable_spool() {
-        let dir = tempfile::tempdir().unwrap();
-        let spool = dir.path().join("spool.ndjson");
-        append_spool_event(&spool, &valid_test_batch().events[0].to_string()).unwrap();
-        let before = fs::read(&spool).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            stream.read_to_end(&mut request).unwrap();
-            let body = r#"{"accepted":true,"accepted_events":1,"message":"ok","retry_after_seconds":null,"max_batch_events":100}"#;
-            write!(
-                stream,
-                "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len() + 10
-            )
-            .unwrap();
-        });
-        let result = send_spool_with_retry(
-            &spool,
-            "endpoint-1",
-            &format!("http://{address}/v1/ingest"),
-            None,
-            100,
-            &RetryPolicy {
-                max_attempts: 1,
-                ..RetryPolicy::default()
-            },
-        );
-        server.join().unwrap();
-        assert!(result.is_err());
-        assert_eq!(fs::read(&spool).unwrap(), before);
+    fn invalid_acknowledgement_framing_retains_durable_spool() {
+        for malformed_status in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let spool = dir.path().join("spool.ndjson");
+            append_spool_event(&spool, &valid_test_batch().events[0].to_string()).unwrap();
+            let before = fs::read(&spool).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).unwrap();
+                let body = r#"{"accepted":true,"accepted_events":1,"message":"ok","retry_after_seconds":null,"max_batch_events":100}"#;
+                let reason = if malformed_status {
+                    "Accepted\nInjected: yes"
+                } else {
+                    "Accepted"
+                };
+                let length = body.len() + if malformed_status { 0 } else { 10 };
+                write!(
+                    stream,
+                    "HTTP/1.1 202 {reason}\r\nContent-Length: {length}\r\n\r\n{body}"
+                )
+                .unwrap();
+            });
+            let result = send_spool_with_retry(
+                &spool,
+                "endpoint-1",
+                &format!("http://{address}/v1/ingest"),
+                None,
+                100,
+                &RetryPolicy {
+                    max_attempts: 1,
+                    ..RetryPolicy::default()
+                },
+            );
+            server.join().unwrap();
+            assert!(result.is_err());
+            assert_eq!(fs::read(&spool).unwrap(), before);
+        }
     }
 
     #[test]
