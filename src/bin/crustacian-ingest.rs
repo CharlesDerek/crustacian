@@ -644,12 +644,23 @@ struct InFlightGuard {
 
 impl InFlightGuard {
     fn try_acquire(in_flight: Arc<AtomicUsize>, limit: usize) -> Option<Self> {
-        in_flight
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
-                (active < limit).then(|| active + 1)
-            })
-            .ok()?;
-        Some(Self { in_flight })
+        // A compare/exchange loop works on both the supported older toolchains
+        // and newer Rust releases that renamed AtomicUsize::fetch_update.
+        let mut active = in_flight.load(Ordering::SeqCst);
+        loop {
+            if active >= limit {
+                return None;
+            }
+            match in_flight.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self { in_flight }),
+                Err(observed) => active = observed,
+            }
+        }
     }
 }
 
