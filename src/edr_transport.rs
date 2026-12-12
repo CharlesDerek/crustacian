@@ -773,9 +773,6 @@ fn post_json(
     let mut stream = TcpStream::connect((target.host.as_str(), target.port))
         .map_err(|error| transport_io_context("connect to ingest", error))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .map_err(|error| transport_io_context("set initial read timeout", error))?;
-    stream
         .set_write_timeout(Some(Duration::from_secs(15)))
         .map_err(|error| transport_io_context("set write timeout", error))?;
 
@@ -793,11 +790,22 @@ fn post_json(
         body.len()
     )?;
     stream.write_all(body)?;
+    // Configure read mode before half-closing. XNU rejects socket-option
+    // changes once our write half and the peer's write half have both closed.
+    stream
+        .set_nonblocking(true)
+        .map_err(|error| transport_io_context("prepare bounded response reads", error))?;
     stream
         .shutdown(Shutdown::Write)
         .map_err(|error| transport_io_context("finish ingest request", error))?;
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    read_http_response(&mut stream, Duration::from_secs(15))
+}
+
+// The socket is already nonblocking. Keep the deadline in userspace instead
+// of updating SO_RCVTIMEO after each read; FIN may arrive at any point.
+fn read_http_response(reader: &mut impl Read, budget: Duration) -> io::Result<(u16, Vec<u8>)> {
+    let deadline = Instant::now() + budget;
     let mut response = Vec::new();
     let mut buffer = [0_u8; 4096];
     loop {
@@ -807,12 +815,15 @@ fn post_json(
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::TimedOut, "ingest response deadline exceeded")
             })?;
-        stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|error| transport_io_context("update response deadline", error))?;
-        let count = stream
-            .read(&mut buffer)
-            .map_err(|error| transport_io_context("read ingest response", error))?;
+        let count = match reader.read(&mut buffer) {
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(remaining.min(Duration::from_millis(5)));
+                continue;
+            }
+            Err(error) => return Err(transport_io_context("read ingest response", error)),
+        };
         if count == 0 {
             break;
         }
@@ -1179,6 +1190,76 @@ mod tests {
             (200, b"{}".to_vec())
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn response_is_read_after_both_tcp_write_halves_close() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.set_nonblocking(true).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        // Join before reading so the peer's response and FIN have both been
+        // issued. Changing SO_RCVTIMEO here fails on macOS with EINVAL.
+        thread::spawn(move || {
+            let mut request = Vec::new();
+            server.read_to_end(&mut request).unwrap();
+            server
+                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+            server.shutdown(Shutdown::Write).unwrap();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            read_http_response(&mut client, Duration::from_secs(2)).unwrap(),
+            (202, b"{}".to_vec())
+        );
+    }
+
+    #[test]
+    fn trickled_response_cannot_renew_the_whole_response_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let writer = thread::spawn(move || {
+            for _ in 0..30 {
+                if server.write_all(b"x").is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = Instant::now();
+        let error = read_http_response(&mut client, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(client);
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn response_reader_bounds_bytes_and_rechecks_deadline_after_interruption() {
+        let mut oversized = io::Cursor::new(vec![b'x'; MAX_RESPONSE_BYTES + 1]);
+        assert_eq!(
+            read_http_response(&mut oversized, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        struct Interrupted;
+        impl Read for Interrupted {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
+        }
+        assert_eq!(
+            read_http_response(&mut Interrupted, Duration::from_millis(5))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 
     #[test]

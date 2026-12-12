@@ -39,12 +39,18 @@ Stage 4: configurable retry policy and replay-safe ingest.
 
 ## Completed Log
 
+- 2026-12-12: Repaired macOS response reads after TCP half-close. The sender
+  configures nonblocking mode before write shutdown and enforces its monotonic
+  deadline without changing socket options after peer FIN. Added deterministic
+  peer-close, trickled-response deadline, byte-budget, and Interrupted-read
+  coverage. Strict acknowledgement validation and durable spool rules remain.
+
 - 2026-12-12: Bounded worker admission before spawning and one deadline for
   request headers/body. Rejected ambiguous or truncated HTTP framing; bounded
   response bytes and required exact acknowledgement framing before spool
   compaction. Disabled HTTPS redirects, rejected header-control credentials,
   repaired IPv6 loopback URLs, and accepted formatting-only legacy replays
-  without weakening changed-fact collision checks. Verified 51 tests across
+  without weakening changed-fact collision checks. Verified 54 tests across
   library/CLI/ingest/replay targets, strict Clippy, format, and build on Linux.
   The truncated-ack regression fails on the earlier implementation. Existing
   private ecosystem work and original dirty checkouts were not included.
