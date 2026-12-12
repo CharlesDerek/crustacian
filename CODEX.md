@@ -39,6 +39,13 @@ Stage 4: configurable retry policy and replay-safe ingest.
 
 ## Completed Log
 
+- 2026-12-12: Synchronized spool readers and statistics with producer/compaction
+  locks so an unfinished append cannot become a malformed delivery batch.
+  Statistics now report UTF-8/read errors instead of silently truncating counts.
+  Both regressions failed before the fix; all 56 tests, formatting, strict Clippy,
+  and build passed after it. Validation: `cargo test --locked --all-targets`,
+  `cargo clippy --locked --all-targets -- -D warnings`, `cargo build --locked`.
+
 - 2026-12-12: Repaired macOS response reads after TCP half-close. The sender
   configures nonblocking mode before write shutdown and enforces its monotonic
   deadline without changing socket options after peer FIN. Added deterministic

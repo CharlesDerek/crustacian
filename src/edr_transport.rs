@@ -169,17 +169,19 @@ struct HttpAttempt {
 }
 
 pub fn spool_stats(spool_path: &Path) -> io::Result<SpoolStats> {
+    with_spool_lock(spool_path, || spool_stats_locked(spool_path))
+}
+
+fn spool_stats_locked(spool_path: &Path) -> io::Result<SpoolStats> {
     if !spool_path.exists() {
         return Ok(SpoolStats::default());
     }
 
     let disk_bytes = fs::metadata(spool_path)?.len();
     let file = File::open(spool_path)?;
-    let queued_events = BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter(|line| !line.trim().is_empty())
-        .count();
+    let queued_events = BufReader::new(file).lines().try_fold(0, |count, line| {
+        line.map(|line| count + usize::from(!line.trim().is_empty()))
+    })?;
 
     Ok(SpoolStats {
         queued_events,
@@ -664,6 +666,11 @@ fn require_bool_field(event: &Value, field: &str) -> Result<(), String> {
 }
 
 fn read_spool_lines(spool_path: &Path) -> io::Result<Vec<String>> {
+    with_spool_lock(spool_path, || read_spool_lines_locked(spool_path))
+}
+
+// The caller holds the producer/compaction lock for a complete file snapshot.
+fn read_spool_lines_locked(spool_path: &Path) -> io::Result<Vec<String>> {
     if !spool_path.exists() {
         return Ok(Vec::new());
     }
@@ -681,7 +688,7 @@ fn read_spool_lines(spool_path: &Path) -> io::Result<Vec<String>> {
 
 fn remove_delivered_lines(spool_path: &Path, delivered_lines: &[String]) -> io::Result<()> {
     with_spool_lock(spool_path, || {
-        let lines = read_spool_lines(spool_path)?;
+        let lines = read_spool_lines_locked(spool_path)?;
         if !lines.starts_with(delivered_lines) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1625,6 +1632,67 @@ mod tests {
         assert_eq!(report.next_retry_at, Some(next_attempt_at));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn spool_readers_wait_for_an_in_progress_append() {
+        use std::sync::mpsc;
+        for stats_only in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let spool = dir.path().join("spool.ndjson");
+            let lock = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(spool.with_extension("ndjson.lock"))
+                .unwrap();
+            lock.lock_exclusive().unwrap();
+            fs::write(&spool, r#"{"event":"#).unwrap();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (result_tx, result_rx) = mpsc::channel();
+            let reader_path = spool.clone();
+            let reader = thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                let result = if stats_only {
+                    spool_stats(&reader_path).map(|stats| stats.queued_events)
+                } else {
+                    read_spool_lines(&reader_path).and_then(|lines| {
+                        for line in &lines {
+                            serde_json::from_str::<Value>(line)?;
+                        }
+                        Ok(lines.len())
+                    })
+                };
+                result_tx.send(result).unwrap();
+            });
+            started_rx.recv().unwrap();
+            assert!(matches!(
+                result_rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            fs::write(&spool, "{\"event\":1}\n").unwrap();
+            FileExt::unlock(&lock).unwrap();
+            assert_eq!(
+                result_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap(),
+                1
+            );
+            reader.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn spool_stats_reports_corrupt_utf8_instead_of_silent_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.ndjson");
+        fs::write(&spool, b"{}\n\xff\n{}\n").unwrap();
+        assert_eq!(
+            spool_stats(&spool).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
