@@ -39,6 +39,16 @@ Stage 4: configurable retry policy and replay-safe ingest.
 
 ## Completed Log
 
+- 2026-12-12: Bounded worker admission before spawning and one deadline for
+  request headers/body. Rejected ambiguous or truncated HTTP framing; bounded
+  response bytes and required exact acknowledgement framing before spool
+  compaction. Disabled HTTPS redirects, rejected header-control credentials,
+  repaired IPv6 loopback URLs, and accepted formatting-only legacy replays
+  without weakening changed-fact collision checks. Verified 50 tests across
+  library/CLI/ingest/replay targets, strict Clippy, format, and build on Linux.
+  The truncated-ack regression fails on the earlier implementation. Existing
+  private ecosystem work and original dirty checkouts were not included.
+
 - 2026-09-24: Completed Stage 4 endpoint delivery reliability. Configurable
   retry settings are bounded and validated; full server acknowledgement is
   required before compaction; delivery attempts are serialized; the server

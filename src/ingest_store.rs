@@ -84,8 +84,16 @@ pub fn write_accepted_events(data_dir: &Path, batch: &IngestBatch) -> io::Result
             .optional()
             .map_err(io_error)?;
         match existing {
-            Some(previous) if previous != body => return Err(io::Error::new(io::ErrorKind::InvalidData, "event ID reused with different body")),
-            Some(_) => {},
+            Some(previous) => {
+                // Early legacy imports stored the original JSON line. Compare
+                // decoded facts, so formatting alone cannot poison safe replay.
+                let previous: Value = serde_json::from_str(&previous).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "stored event body is invalid JSON")
+                })?;
+                if previous != *event {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "event ID reused with different body"));
+                }
+            },
             None => count += tx.execute("INSERT INTO events(endpoint_id,event_id,body,schema_version,accepted_ms) VALUES (?1,?2,?3,?4,?5)", params![batch.endpoint_id, id, body, schema, accepted_ms]).map_err(io_error)?,
         }
     }
@@ -218,6 +226,32 @@ mod tests {
         assert_eq!(write_accepted_events(dir.path(), &batch).unwrap(), 0);
         assert_eq!(event_count(dir.path()).unwrap(), 1);
     }
+    #[test]
+    fn delivery_replay_accepts_previously_imported_json_formatting() {
+        let dir = tempfile::tempdir().unwrap();
+        let batch = IngestBatch {
+            schema_version: INGEST_BATCH_SCHEMA.into(),
+            batch_id: "batch-old".into(),
+            endpoint_id: "endpoint-1".into(),
+            sent_at: "now".into(),
+            spool: SpoolStats::default(),
+            events: vec![
+                serde_json::json!({"event_id": "event-old", "schema_version": "v0", "evidence": "same facts"}),
+            ],
+        };
+        assert_eq!(write_accepted_events(dir.path(), &batch).unwrap(), 1);
+        let conn = open(dir.path(), false).unwrap();
+        let legacy =
+            r#"{ "schema_version": "v0", "event_id": "event-old", "evidence": "same facts" }"#;
+        conn.execute("UPDATE events SET body=?1", [legacy]).unwrap();
+        drop(conn);
+        assert_eq!(write_accepted_events(dir.path(), &batch).unwrap(), 0);
+        let mut conflict = batch.clone();
+        conflict.events[0]["evidence"] = serde_json::json!("changed facts");
+        assert!(write_accepted_events(dir.path(), &conflict).is_err());
+        assert_eq!(event_count(dir.path()).unwrap(), 1);
+    }
+
     #[test]
     fn concurrent_replay_and_conflicting_id_are_fenced() {
         let dir = tempfile::tempdir().unwrap();

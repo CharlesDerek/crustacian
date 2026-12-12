@@ -120,3 +120,43 @@ See
 [ML, Suricata, Mesh Broker, and Dashboard Checklist](ml-suricata-dashboard-checklist.md)
 for the planned endpoint dashboard, Suricata intake, optional Langfuse/Paperclip
 ML integrations, and ad hoc mesh broker work.
+
+## Bounded connection and acknowledgement handling
+
+The listener reserves an in-flight slot **before** spawning a worker. Excess
+connections receive HTTP 429 without a worker, with a 250 ms response write
+budget. Slots are released when processing ends, including malformed requests
+and I/O failures. The configured limit bounds active worker threads; it does
+not represent a throughput guarantee.
+
+Each accepted connection has one 15-second deadline covering headers and body,
+so sending occasional bytes cannot renew the budget. Headers are limited to
+64 KiB and bodies to 8 MiB. Incomplete framing, invalid protocol versions,
+duplicate Authorization/Content-Length, folded headers, and Transfer-Encoding
+are rejected. This server accepts Content-Length framing only and closes each
+connection; a reverse proxy must dechunk requests before forwarding them.
+
+The endpoint sender bounds acknowledgements to 64 KiB and uses a 15-second
+whole-response deadline for loopback HTTP (HTTPS keeps its 30-second request
+budget). Local HTTP acknowledgements require one exact Content-Length and
+unambiguous framing. A JSON success body received under a truncated or invalid
+HTTP frame cannot compact the durable spool. HTTPS redirects are disabled so
+telemetry stays at the configured destination. Header-control bytes in bearer
+tokens are rejected, and IPv6 loopback URLs are normalized correctly.
+
+Regression verification (Linux, synthetic loopback traffic only):
+
+```sh
+cargo test --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked
+```
+
+The socket tests exercise admission pressure, fragmented requests, trickled
+headers/bodies, malformed framing, and spool preservation after a truncated
+acknowledgement. Windows/macOS and an external TLS proxy need separate runtime
+verification.
+
+Legacy stores containing differently formatted JSON are compared by decoded
+event facts on replay. Whitespace/key ordering does not cause a false conflict;
+changed facts under the same endpoint/event ID still roll back the whole batch.

@@ -6,13 +6,15 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crustacian::edr_transport::{
     validate_batch, write_accepted_events, IngestBatch, IngestResponse,
 };
 
 const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REQUEST_HEADER_BYTES: usize = 64 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 static DUPLICATE: AtomicU64 = AtomicU64::new(0);
 static REJECTED: AtomicU64 = AtomicU64::new(0);
@@ -56,13 +58,9 @@ fn main() -> io::Result<()> {
     let in_flight = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let stream = stream?;
-        let config = config.clone();
-        let in_flight = Arc::clone(&in_flight);
-        thread::spawn(move || {
-            if let Err(error) = handle_connection(stream, config, in_flight) {
-                eprintln!("ingest connection failed: {error}");
-            }
-        });
+        if let Err(error) = dispatch_connection(stream, config.clone(), Arc::clone(&in_flight)) {
+            eprintln!("ingest admission failed: {error}");
+        }
     }
 
     Ok(())
@@ -205,16 +203,16 @@ fn parse_args() -> io::Result<ServerConfig> {
     })
 }
 
-fn handle_connection(
+// Reserve a slot before creating a worker. Rejected peers never get a thread;
+// their small backpressure response has a separate, short write budget.
+fn dispatch_connection(
     mut stream: TcpStream,
     config: ServerConfig,
     in_flight: Arc<AtomicUsize>,
-) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
-    let active = in_flight.fetch_add(1, Ordering::SeqCst);
-    if active >= config.max_in_flight {
-        in_flight.fetch_sub(1, Ordering::SeqCst);
+) -> io::Result<Option<thread::JoinHandle<()>>> {
+    let Some(guard) = InFlightGuard::try_acquire(Arc::clone(&in_flight), config.max_in_flight)
+    else {
+        stream.set_write_timeout(Some(Duration::from_millis(250)))?;
         let response = IngestResponse {
             accepted: false,
             accepted_events: 0,
@@ -222,9 +220,26 @@ fn handle_connection(
             retry_after_seconds: Some(config.retry_after_seconds),
             max_batch_events: Some(config.max_batch_events),
         };
-        return write_json_response(&mut stream, 429, &response);
-    }
-    let _guard = InFlightGuard::new(Arc::clone(&in_flight));
+        write_json_response(&mut stream, 429, &response)?;
+        return Ok(None);
+    };
+    thread::Builder::new()
+        .name("crustacian-ingest".into())
+        .spawn(move || {
+            if let Err(error) = handle_connection(stream, config, guard) {
+                eprintln!("ingest connection failed: {error}");
+            }
+        })
+        .map(Some)
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    config: ServerConfig,
+    guard: InFlightGuard,
+) -> io::Result<()> {
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+    let in_flight = &guard.in_flight;
 
     let request = match read_http_request(&mut stream) {
         Ok(request) => request,
@@ -439,32 +454,127 @@ fn split_http_body(request: &[u8]) -> io::Result<&[u8]> {
 }
 
 fn read_http_request(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    read_http_request_with_budget(stream, REQUEST_TIMEOUT)
+}
+
+fn read_http_request_with_budget(stream: &mut TcpStream, budget: Duration) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + budget;
     let mut request = Vec::new();
-    let mut buffer = [0_u8; 1];
-    while !request.ends_with(b"\r\n\r\n") {
-        let read = stream.read(&mut buffer)?;
+    let mut buffer = [0_u8; 4096];
+    let header_end = loop {
+        let start = request.len().saturating_sub(3);
+        let read = read_before_deadline(stream, &mut buffer, deadline)?;
         if read == 0 {
-            break;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete HTTP headers",
+            ));
         }
-        request.push(buffer[0]);
-        if request.len() > 64 * 1024 {
+        request.extend_from_slice(&buffer[..read]);
+        if let Some(offset) = request[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = start + offset + 4;
+            if end > MAX_REQUEST_HEADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "HTTP headers exceed 64 KiB",
+                ));
+            }
+            break end;
+        }
+        if request.len() >= MAX_REQUEST_HEADER_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "HTTP headers exceed 64 KiB",
             ));
         }
+    };
+    let headers = std::str::from_utf8(&request[..header_end])
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "HTTP headers must be ASCII"))?;
+    validate_http_headers(headers)?;
+    let content_length = parse_content_length(headers)?;
+    let expected = header_end + content_length;
+    if request.len() > expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP body exceeds declared length",
+        ));
     }
-
-    let header_text = String::from_utf8_lossy(&request);
-    let content_length = parse_content_length(&header_text)?;
-
-    let mut body = vec![0_u8; content_length];
-    if content_length > 0 {
-        stream.read_exact(&mut body)?;
-        request.extend_from_slice(&body);
+    while request.len() < expected {
+        let remaining = (expected - request.len()).min(buffer.len());
+        let read = read_before_deadline(stream, &mut buffer[..remaining], deadline)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete HTTP body",
+            ));
+        }
+        request.extend_from_slice(&buffer[..read]);
     }
-
     Ok(request)
+}
+
+fn read_before_deadline(
+    stream: &mut TcpStream,
+    buffer: &mut [u8],
+    deadline: Instant,
+) -> io::Result<usize> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "HTTP request deadline exceeded"))?;
+    stream.set_read_timeout(Some(remaining))?;
+    stream.read(buffer)
+}
+
+fn validate_http_headers(headers: &str) -> io::Result<()> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP headers");
+    if !headers.is_ascii() || !headers.ends_with("\r\n\r\n") {
+        return Err(invalid());
+    }
+    let mut lines = headers[..headers.len() - 4].split("\r\n");
+    let parts = lines
+        .next()
+        .ok_or_else(invalid)?
+        .split(' ')
+        .collect::<Vec<_>>();
+    if parts.len() != 3
+        || parts[0].is_empty()
+        || parts[1].is_empty()
+        || !matches!(parts[2], "HTTP/1.0" | "HTTP/1.1")
+        || parts[..2]
+            .iter()
+            .any(|p| p.bytes().any(|b| b.is_ascii_control()))
+    {
+        return Err(invalid());
+    }
+    let mut authorization_seen = false;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or_else(invalid)?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        {
+            return Err(invalid());
+        }
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Transfer-Encoding is unsupported",
+            ));
+        }
+        if name.eq_ignore_ascii_case("authorization") {
+            if authorization_seen {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate Authorization header",
+                ));
+            }
+            authorization_seen = true;
+        }
+    }
+    Ok(())
 }
 
 fn parse_content_length(headers: &str) -> io::Result<usize> {
@@ -480,7 +590,14 @@ fn parse_content_length(headers: &str) -> io::Result<usize> {
                     "duplicate Content-Length header",
                 ));
             }
-            let parsed = value.trim().parse::<usize>().map_err(|_| {
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid Content-Length header",
+                ));
+            }
+            let parsed = value.parse::<usize>().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length header")
             })?;
             if parsed > MAX_REQUEST_BODY_BYTES {
@@ -526,8 +643,13 @@ struct InFlightGuard {
 }
 
 impl InFlightGuard {
-    fn new(in_flight: Arc<AtomicUsize>) -> Self {
-        Self { in_flight }
+    fn try_acquire(in_flight: Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        in_flight
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+                (active < limit).then(|| active + 1)
+            })
+            .ok()?;
+        Some(Self { in_flight })
     }
 }
 
@@ -540,6 +662,128 @@ impl Drop for InFlightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn admission_is_atomic_and_releases_slots_on_drop() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let workers = (0..16)
+            .map(|_| {
+                let active = Arc::clone(&active);
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let guard = InFlightGuard::try_acquire(active, 4);
+                    barrier.wait();
+                    let admitted = guard.is_some();
+                    drop(guard);
+                    admitted
+                })
+            })
+            .collect::<Vec<_>>();
+        let admitted = workers
+            .into_iter()
+            .filter_map(|w| w.join().unwrap().then_some(()))
+            .count();
+        assert_eq!(admitted, 4);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(InFlightGuard::try_acquire(Arc::clone(&active), 0).is_none());
+    }
+
+    #[test]
+    fn overloaded_connection_is_rejected_without_spawning_a_worker() {
+        let (mut client, server) = socket_pair();
+        let active = Arc::new(AtomicUsize::new(1));
+        let config = ServerConfig {
+            bind: "127.0.0.1:0".into(),
+            data_dir: PathBuf::from("unused"),
+            max_batch_events: 100,
+            max_in_flight: 1,
+            retry_after_seconds: 3,
+            bearer_token: None,
+            endpoint_tokens: None,
+        };
+        assert!(dispatch_connection(server, config, Arc::clone(&active))
+            .unwrap()
+            .is_none());
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 429"));
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fragmented_http_request_preserves_exact_body() {
+        let (mut client, mut server) = socket_pair();
+        let writer = thread::spawn(move || {
+            for chunk in [
+                b"POST /v1/ingest HTTP/1.1\r\nContent-Length: 2\r".as_slice(),
+                b"\n\r",
+                b"\n{",
+                b"}",
+            ] {
+                client.write_all(chunk).unwrap();
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let request = read_http_request_with_budget(&mut server, Duration::from_secs(2)).unwrap();
+        assert_eq!(split_http_body(&request).unwrap(), b"{}");
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn trickled_headers_and_body_share_one_request_deadline() {
+        for prefix in [
+            b"".as_slice(),
+            b"POST /v1/ingest HTTP/1.1\r\nContent-Length: 1000\r\n\r\n",
+        ] {
+            let (mut client, mut server) = socket_pair();
+            client.write_all(prefix).unwrap();
+            let writer = thread::spawn(move || {
+                for _ in 0..20 {
+                    if client.write_all(b"x").is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let start = Instant::now();
+            let error =
+                read_http_request_with_budget(&mut server, Duration::from_millis(100)).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            drop(server);
+            writer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn incomplete_and_ambiguous_requests_are_rejected() {
+        for request in [
+            "POST /v1/ingest HTTP/1.1\r\n",
+            "POST /v1/ingest HTTP/1.1\r\nContent-Length: 2\r\n\r\n{",
+            "POST /v1/ingest HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST /v1/ingest HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+            "POST /v1/ingest HTTP/1.1\r\nAuthorization: Bearer a\r\nauthorization: Bearer b\r\n\r\n",
+            "POST /v1/ingest HTTP/1.1\r\n Content-Length: 0\r\n\r\n",
+            "POST /v1/ingest HTTP/9.0\r\n\r\n",
+            "POST /v1/ingest HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}",
+        ] {
+            let (mut client, mut server) = socket_pair();
+            client.write_all(request.as_bytes()).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(read_http_request(&mut server).unwrap_err().kind(), io::ErrorKind::InvalidData, "{request}");
+        }
+    }
 
     const REQUEST_WITH_VALID_TOKEN: &str = concat!(
         "POST /v1/ingest HTTP/1.1\r\n",

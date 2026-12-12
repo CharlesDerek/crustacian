@@ -4,12 +4,15 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::Path;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 
 pub const INGEST_BATCH_SCHEMA: &str = "crustacian.ingest.batch.v0";
 
@@ -436,6 +439,7 @@ fn send_spool_with_retry_locked(
         events,
     };
 
+    validate_bearer_token(bearer_token)?;
     let target = parse_http_url(ingest_url)?;
     let body = serde_json::to_vec(&batch)?;
     let http_attempt = post_json_with_retry(&target, bearer_token, &body, retry_policy)?;
@@ -785,8 +789,29 @@ fn post_json(
     stream.write_all(body)?;
     stream.shutdown(Shutdown::Write)?;
 
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut response = Vec::new();
-    stream.read_to_end(&mut response)?;
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "ingest response deadline exceeded")
+            })?;
+        stream.set_read_timeout(Some(remaining))?;
+        let count = stream.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        if response.len() + count > MAX_RESPONSE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ingest response exceeds 64 KiB",
+            ));
+        }
+        response.extend_from_slice(&buffer[..count]);
+    }
     parse_http_response(&response)
 }
 
@@ -795,7 +820,9 @@ fn post_json_https(
     bearer_token: Option<&str>,
     body: &[u8],
 ) -> io::Result<(u16, Vec<u8>)> {
-    let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(30));
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none());
     if let Ok(path) = std::env::var("CRUSTACIAN_INGEST_CA_PEM") {
         let pem = fs::read(path)?;
         builder = builder
@@ -822,8 +849,16 @@ fn post_json_https(
 
     let response = request.send().map_err(io::Error::other)?;
     let status_code = response.status().as_u16();
-    let response_body = response.bytes().map_err(io::Error::other)?.to_vec();
-
+    let mut response_body = Vec::new();
+    response
+        .take((MAX_RESPONSE_BYTES + 1) as u64)
+        .read_to_end(&mut response_body)?;
+    if response_body.len() > MAX_RESPONSE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ingest response exceeds 64 KiB",
+        ));
+    }
     Ok((status_code, response_body))
 }
 
@@ -946,6 +981,9 @@ fn parse_http_url(url: &str) -> io::Result<HttpTarget> {
     let parsed_host = parsed
         .host_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "ingest URL host is empty"))?;
+    // url::Url includes brackets in host_str() for IPv6. Socket APIs require
+    // the address without brackets; the HTTP URL needs exactly one pair.
+    let parsed_host = parsed_host.trim_start_matches('[').trim_end_matches(']');
     if parsed.scheme() == "http" && !matches!(parsed_host, "localhost" | "127.0.0.1" | "::1") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -981,23 +1019,80 @@ fn parse_http_url(url: &str) -> io::Result<HttpTarget> {
     })
 }
 
+fn validate_bearer_token(token: Option<&str>) -> io::Result<()> {
+    if token.is_some_and(|value| value.bytes().any(|b| !b.is_ascii() || b.is_ascii_control())) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bearer token contains invalid header bytes",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_http_response(response: &[u8]) -> io::Result<(u16, Vec<u8>)> {
-    let separator = b"\r\n\r\n";
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid or incomplete HTTP response",
+        )
+    };
     let header_end = response
-        .windows(separator.len())
-        .position(|window| window == separator)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP response"))?;
-    let headers = String::from_utf8_lossy(&response[..header_end]);
-    let status_code = headers
-        .lines()
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(invalid)?;
+    if header_end > MAX_RESPONSE_HEADER_BYTES || response.len() > MAX_RESPONSE_BYTES {
+        return Err(invalid());
+    }
+    let headers = std::str::from_utf8(&response[..header_end]).map_err(|_| invalid())?;
+    if !headers.is_ascii() {
+        return Err(invalid());
+    }
+    let mut lines = headers.split("\r\n");
+    let status = lines
         .next()
-        .and_then(|status| status.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status code"))?;
-    Ok((
-        status_code,
-        response[header_end + separator.len()..].to_vec(),
-    ))
+        .ok_or_else(invalid)?
+        .split(' ')
+        .collect::<Vec<_>>();
+    if status.len() < 2
+        || !matches!(status[0], "HTTP/1.0" | "HTTP/1.1")
+        || status[1].len() != 3
+        || !status[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let status_code = status[1].parse::<u16>().map_err(|_| invalid())?;
+    if !(100..=599).contains(&status_code) {
+        return Err(invalid());
+    }
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':').ok_or_else(invalid)?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        {
+            return Err(invalid());
+        }
+        // The local ingest server uses Content-Length. Do not interpret an
+        // ambiguous/chunked response as an acknowledgement and delete evidence.
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(invalid());
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let value = value.trim();
+            if length.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            length = Some(value.parse::<usize>().map_err(|_| invalid())?);
+        }
+    }
+    let body = &response[header_end + 4..];
+    if length != Some(body.len()) {
+        return Err(invalid());
+    }
+    Ok((status_code, body.to_vec()))
 }
 
 fn stable_id(value: &str) -> String {
@@ -1015,6 +1110,78 @@ fn hostname() -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn response_framing_must_be_complete_and_unambiguous() {
+        assert_eq!(
+            parse_http_response(b"HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\n{}").unwrap(),
+            (202, b"{}".to_vec())
+        );
+        for response in [
+            "HTTP/1.1 202 Accepted\r\nContent-Length: 3\r\n\r\n{}",
+            "HTTP/1.1 202 Accepted\r\nContent-Length: 1\r\n\r\n{}",
+            "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
+            "HTTP/1.1 202 Accepted\r\n\r\n{}",
+            "NOTHTTP 202 Accepted\r\nContent-Length: 2\r\n\r\n{}",
+        ] {
+            assert!(
+                parse_http_response(response.as_bytes()).is_err(),
+                "{response}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_loopback_url_is_normalized_once() {
+        let target = parse_http_url("http://[::1]:8080/v1/ingest").unwrap();
+        assert_eq!(target.host, "::1");
+        assert_eq!(target.url, "http://[::1]:8080/v1/ingest");
+        assert!(parse_http_url("http://[2001:db8::1]/v1/ingest").is_err());
+    }
+
+    #[test]
+    fn credentials_cannot_inject_http_headers() {
+        assert!(validate_bearer_token(Some("token\r\nInjected: yes")).is_err());
+        assert!(validate_bearer_token(Some("token\0")).is_err());
+        assert!(validate_bearer_token(Some("valid-token")).is_ok());
+    }
+
+    #[test]
+    fn truncated_acknowledgement_retains_durable_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.ndjson");
+        append_spool_event(&spool, &valid_test_batch().events[0].to_string()).unwrap();
+        let before = fs::read(&spool).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).unwrap();
+            let body = r#"{"accepted":true,"accepted_events":1,"message":"ok","retry_after_seconds":null,"max_batch_events":100}"#;
+            write!(
+                stream,
+                "HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len() + 10
+            )
+            .unwrap();
+        });
+        let result = send_spool_with_retry(
+            &spool,
+            "endpoint-1",
+            &format!("http://{address}/v1/ingest"),
+            None,
+            100,
+            &RetryPolicy {
+                max_attempts: 1,
+                ..RetryPolicy::default()
+            },
+        );
+        server.join().unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&spool).unwrap(), before);
+    }
 
     #[test]
     fn retry_configuration_enforces_bounded_explicit_values() {
