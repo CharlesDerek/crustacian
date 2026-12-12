@@ -516,6 +516,14 @@ fn read_retry_schedule(retry_state_path: &Path) -> io::Result<RetrySchedule> {
 fn clear_retry_schedule(retry_state_path: &Path) -> io::Result<()> {
     if retry_state_path.exists() {
         fs::remove_file(retry_state_path)?;
+        #[cfg(unix)]
+        File::open(
+            retry_state_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(".")),
+        )?
+        .sync_all()?;
     }
     Ok(())
 }
@@ -542,7 +550,20 @@ fn write_next_retry_schedule(
         last_error: Some(message.to_string()),
     };
     let content = serde_json::to_string_pretty(&schedule)?;
-    fs::write(retry_state_path, content)?;
+    let parent = retry_state_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut replacement = tempfile::Builder::new()
+        .prefix(".crustacian-retry-")
+        .tempfile_in(parent)?;
+    replacement.write_all(content.as_bytes())?;
+    replacement.as_file().sync_all()?;
+    replacement
+        .persist(retry_state_path)
+        .map_err(|error| error.error)?;
+    #[cfg(unix)]
+    File::open(parent)?.sync_all()?;
     Ok(next_retry_at)
 }
 
@@ -1548,6 +1569,32 @@ mod tests {
             exponential_backoff(initial, max, 4),
             Duration::from_secs(10)
         );
+    }
+
+    #[test]
+    fn retry_schedule_replacement_preserves_an_open_previous_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("retry.json");
+        let policy = RetryPolicy::default();
+        write_next_retry_schedule(&path, &policy, &RetrySchedule::default(), "first", None)
+            .unwrap();
+        let previous_bytes = fs::read(&path).unwrap();
+        let mut previous_reader = File::open(&path).unwrap();
+        let previous = read_retry_schedule(&path).unwrap();
+        write_next_retry_schedule(&path, &policy, &previous, "second", None).unwrap();
+        let mut observed = Vec::new();
+        previous_reader.read_to_end(&mut observed).unwrap();
+        assert_eq!(
+            observed, previous_bytes,
+            "readers must never observe an in-place schedule overwrite"
+        );
+        let current = read_retry_schedule(&path).unwrap();
+        assert_eq!(current.consecutive_failures, 2);
+        assert_eq!(current.last_error.as_deref(), Some("second"));
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        clear_retry_schedule(&path).unwrap();
+        assert!(!path.exists());
+        clear_retry_schedule(&path).unwrap();
     }
 
     #[test]

@@ -39,6 +39,11 @@ Stage 4: configurable retry policy and replay-safe ingest.
 
 ## Completed Log
 
+- 2026-12-12: Retry schedules now use synced atomic sibling replacement instead
+  of truncating the active JSON file; deletion also syncs the parent on Unix.
+  An open-reader snapshot regression failed before the change and now passes.
+  All 57 tests, formatting, strict Clippy, and build passed.
+
 - 2026-12-12: Synchronized spool readers and statistics with producer/compaction
   locks so an unfinished append cannot become a malformed delivery batch.
   Statistics now report UTF-8/read errors instead of silently truncating counts.
