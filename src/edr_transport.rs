@@ -770,9 +770,14 @@ fn post_json(
         return post_json_https(target, bearer_token, body);
     }
 
-    let mut stream = TcpStream::connect((target.host.as_str(), target.port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+    let mut stream = TcpStream::connect((target.host.as_str(), target.port))
+        .map_err(|error| transport_io_context("connect to ingest", error))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .map_err(|error| transport_io_context("set initial read timeout", error))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .map_err(|error| transport_io_context("set write timeout", error))?;
 
     let auth_header = bearer_token
         .filter(|token| !token.trim().is_empty())
@@ -788,7 +793,9 @@ fn post_json(
         body.len()
     )?;
     stream.write_all(body)?;
-    stream.shutdown(Shutdown::Write)?;
+    stream
+        .shutdown(Shutdown::Write)
+        .map_err(|error| transport_io_context("finish ingest request", error))?;
 
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut response = Vec::new();
@@ -800,8 +807,12 @@ fn post_json(
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::TimedOut, "ingest response deadline exceeded")
             })?;
-        stream.set_read_timeout(Some(remaining))?;
-        let count = stream.read(&mut buffer)?;
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|error| transport_io_context("update response deadline", error))?;
+        let count = stream
+            .read(&mut buffer)
+            .map_err(|error| transport_io_context("read ingest response", error))?;
         if count == 0 {
             break;
         }
@@ -814,6 +825,10 @@ fn post_json(
         response.extend_from_slice(&buffer[..count]);
     }
     parse_http_response(&response)
+}
+
+fn transport_io_context(operation: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
 }
 
 fn post_json_https(
